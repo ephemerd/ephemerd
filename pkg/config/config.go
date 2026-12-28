@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/url"
 	"os"
+	"path/filepath"
 	goruntime "runtime"
 	"sort"
 	"strings"
@@ -1999,6 +2000,13 @@ func Load(path string) (*Config, error) {
 		if err := toml.Unmarshal(data, cfg); err != nil {
 			return nil, fmt.Errorf("parsing config: %w", err)
 		}
+
+		// Merge nginx/apache-style fragments from a "conf.d" directory next to
+		// the main config file. Precedence is: struct defaults -> base config
+		// file -> conf.d/*.toml (sorted). See loadConfD for the merge semantics.
+		if err := loadConfD(cfg, filepath.Join(filepath.Dir(path), "conf.d")); err != nil {
+			return nil, err
+		}
 	}
 
 	if err := cfg.validate(); err != nil {
@@ -2006,6 +2014,64 @@ func Load(path string) (*Config, error) {
 	}
 
 	return cfg, nil
+}
+
+// loadConfD merges TOML fragments from an nginx/apache-style conf.d directory
+// into cfg. Fragments are the "*.toml" files directly inside dir, decoded in
+// lexical filename order (so the "10-", "20-" naming convention controls
+// precedence). Directories and dotfiles are skipped.
+//
+// An absent conf.d directory is a no-op and never an error. A directory that
+// cannot be read, or a fragment that fails to parse, returns a wrapped error
+// naming the offending path.
+//
+// Merge semantics come from decoding each fragment into the SAME cfg with the
+// BurntSushi/toml decoder (verified by TestLoad_ConfD_* in config_test.go):
+//   - Nested tables deep-merge: a fragment that sets only some sub-keys of a
+//     [section] leaves the other sub-keys untouched (it does not zero them).
+//   - Scalars: last source wins (the later fragment overrides).
+//   - Slices / arrays-of-tables: a fragment REPLACES that array rather than
+//     appending to it, so each repeated section (e.g. [[github_extra]]) should
+//     live in a single file; a later file redefining it replaces rather than
+//     appends. This matches the figment ".merge" semantics used by the sibling
+//     ePHPm PR, keeping the two repos consistent.
+func loadConfD(cfg *Config, dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("reading config include dir %q: %w", dir, err)
+	}
+
+	var names []string
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if strings.HasPrefix(name, ".") { // skip dotfiles
+			continue
+		}
+		if !strings.HasSuffix(name, ".toml") {
+			continue
+		}
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	for _, name := range names {
+		frag := filepath.Join(dir, name)
+		data, err := os.ReadFile(frag)
+		if err != nil {
+			return fmt.Errorf("reading config fragment %q: %w", frag, err)
+		}
+		if err := toml.Unmarshal(data, cfg); err != nil {
+			return fmt.Errorf("parsing config fragment %q: %w", frag, err)
+		}
+	}
+
+	return nil
 }
 
 // EnsureDispatchToken guarantees c.Dispatch.Token is set, minting a fresh token
